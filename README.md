@@ -138,6 +138,7 @@ orchnes ask --model local-small "Explain RAFT consensus"       # pin a model dir
 orchnes ask --complexity 2 --risk 3 --context 1 --capability 2 --skill security-operations "Review this config: ..."
 orchnes ask --tier T3 --sensitive - < patient-notes.txt   # only local/compliant models
 orchnes ask --tier T1 --dry-run "..."          # print the request (keys masked) without sending
+orchnes ask --tier T2 --retries 2 "..."        # retry transient HTTP/pre-send errors up to 2 times per model
 orchnes ask --tier T2 --log run.log "..."      # append an agent-orchestra run-log line
 ```
 
@@ -145,7 +146,8 @@ How it chooses and recovers:
 - **Model** can be pinned directly with `--model <id>` to run against a specific configured model strictly without fallback; `server_fallback` is ignored for a pinned model.
 - **Tier** comes from `--tier` or the routing matrix (`--complexity --risk --context --capability`).
 - **Order**: models of that tier in config order, then higher tiers only (T3 → T2 → T1). A weaker model never silently takes a harder task.
-- **Fallback**: any failure — HTTP error (429, 5xx, 529 overloaded…), timeout, refusal (`stop_reason: refusal`), content filter, empty answer, or an unset key env var — moves on to the next model; every attempt is reported on stderr.
+- **Retries**: `retries` defaults to `0` and can be set globally in `orchnes.yaml`, per model, or via `--retries <N>` (precedence: CLI > model > global). Retries use bounded exponential backoff with jitter (`retry_base_ms`, `retry_max_ms`), honor `Retry-After` headers, and respect `max_attempts` and `max_elapsed_secs` (stopping if a wait exceeds the remaining deadline). Permanent errors, quota exhaustion, missing credentials, and ambiguous timeouts (unless `retry_ambiguous: true` / `--retry-ambiguous`) are never replayed.
+- **Fallback**: transient failures after retries, quota exhaustion, permanent provider errors, or unset key env vars move on to the next model (unless `--model` is pinned); refusals and content-filter stops halt immediately without routing around them. Every attempt is reported on stderr with retry number and failure class.
 - **Sensitive** (`--sensitive`): only models marked `local: true` or `compliant: true`; if none fit, the request fails instead of leaking data.
 - **Cost**: `price_in`/`price_out` (USD per 1M tokens) give a per-call cost on stderr and in the run log.
 - **Skills**: `--skill NAME` uses that skill's SKILL.md body as the system prompt.
@@ -176,7 +178,7 @@ Integration tests run the binary against temporary fixtures. `tests/gateway_http
 
 ## Not implemented yet (roadmap)
 
-- **Gateway next steps**: streaming, tool use, per-run budgets and a hard spend limit, retries with backoff on the same model, dispatching `TaskContract`s.
+- **Gateway next steps**: streaming, tool use, per-run budgets and a hard spend limit, dispatching `TaskContract`s.
 - **Review loop**: automated checks, then `Verdict`s, then the REVISE/REASSIGN escalation ladder.
 - **24/7 scheduling**: long-running and scheduled runs with a kill switch.
 - **Agent messaging**: a structured task board or queue between agents, plus notifications.

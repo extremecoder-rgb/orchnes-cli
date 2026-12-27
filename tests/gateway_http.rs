@@ -27,11 +27,24 @@ impl Seen {
 
 /// Serves `replies` (status, body) to consecutive connections; returns base URL + receiver.
 fn fake_provider(replies: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<Seen>) {
+    fake_provider_headers(
+        replies
+            .into_iter()
+            .map(|(status, body)| (status, Vec::new(), body.to_string()))
+            .collect(),
+    )
+}
+
+/// Status code, extra response headers, and body for one mock HTTP reply.
+type Reply = (u16, Vec<(&'static str, &'static str)>, String);
+
+/// Serves `replies` (status, extra headers, body) to consecutive connections.
+fn fake_provider_headers(replies: Vec<Reply>) -> (String, mpsc::Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for (status, body) in replies {
+        for (status, extra_headers, body) in replies {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
@@ -53,10 +66,14 @@ fn fake_provider(replies: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<S
                 .map_or(0, |(_, v)| v.parse().unwrap());
             let mut buf = vec![0; len];
             reader.read_exact(&mut buf).unwrap();
+            let mut extra = String::new();
+            for (k, v) in extra_headers {
+                extra.push_str(&format!("{k}: {v}\r\n"));
+            }
             let mut stream = stream;
             write!(
                 stream,
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -363,4 +380,173 @@ fn ask_model_rejects_unknown_id_and_routing_conflicts() {
             text(&o.stderr)
         );
     }
+}
+
+#[test]
+fn ask_retries_transient_errors_and_respects_retry_after_and_precedence() {
+    let (base, rx) = fake_provider_headers(vec![
+        (
+            429,
+            vec![("Retry-After", "0")],
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#.into(),
+        ),
+        (503, Vec::new(), "overloaded".into()),
+        (200, Vec::new(), OPENAI_OK.into()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("g.yaml");
+    fs::write(
+        &cfg,
+        format!(
+            "retries: 1\nretry_base_ms: 1\nretry_max_ms: 2\nmodels:\n\
+             \x20 - {{id: first, provider: openai, base_url: '{base}/v1', model: m1, tier: T3, retries: 0}}\n\
+             \x20 - {{id: second, provider: openai, base_url: '{base}/v1', model: m2, tier: T2, api_key_env: K}}\n"
+        ),
+    )
+    .unwrap();
+    let cfg_str = cfg.to_str().unwrap();
+
+    // --dry-run reflects precedence (model retries=0 overrides global=1; CLI --retries=2 overrides both).
+    let o = orchnes(
+        &[
+            "ask",
+            "--config",
+            cfg_str,
+            "--tier",
+            "T3",
+            "--dry-run",
+            "hi",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("retries: 0\n"),
+        "{}",
+        text(&o.stdout)
+    );
+
+    let o = orchnes(
+        &[
+            "ask",
+            "--config",
+            cfg_str,
+            "--model",
+            "first",
+            "--retries",
+            "2",
+            "--dry-run",
+            "hi",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("retries: 2\n"),
+        "{}",
+        text(&o.stdout)
+    );
+
+    // Pinned model retries 2 times via CLI override, recovers on 3rd attempt, and logs diagnostics to stderr only.
+    let o = orchnes(
+        &[
+            "ask",
+            "--config",
+            cfg_str,
+            "--model",
+            "first",
+            "--retries",
+            "2",
+            "secret-prompt",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "Merhaba!\n");
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("tried first: HTTP 429: slow down (retry 0, rate-limited)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("tried first: HTTP 503: overloaded (retry 1, transient)"),
+        "{err}"
+    );
+    assert!(!err.contains("secret-prompt"), "{err}");
+    for _ in 0..3 {
+        assert!(rx.recv().is_ok());
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn ask_stops_on_refusal_deadline_and_redacts_secrets() {
+    let (base, rx) = fake_provider_headers(vec![
+        (
+            429,
+            vec![("Retry-After", "120")],
+            "rate limited".into(),
+        ),
+        (
+            401,
+            Vec::new(),
+            r#"{"error":{"message":"bad key sk-secret-value"}}"#.into(),
+        ),
+        (
+            200,
+            Vec::new(),
+            r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}}"#.into(),
+        ),
+        (200, Vec::new(), OPENAI_OK.into()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("g.yaml");
+    fs::write(
+        &cfg,
+        format!(
+            "retries: 2\nmax_elapsed_secs: 5\nmodels:\n\
+             \x20 - {{id: a, provider: anthropic, base_url: '{base}', model: claude, tier: T2, api_key_env: SECRET_K}}\n\
+             \x20 - {{id: b, provider: anthropic, base_url: '{base}', model: claude-opus, tier: T1, local: true}}\n\
+             \x20 - {{id: c, provider: openai, base_url: '{base}/v1', model: local, tier: T1, local: true}}\n"
+        ),
+    )
+    .unwrap();
+    let cfg_str = cfg.to_str().unwrap();
+
+    // 1. Retry-After > deadline stops immediately without sleeping 120s or falling back to `b`.
+    let o = orchnes(
+        &["ask", "--config", cfg_str, "--tier", "T2", "hi"],
+        &[("SECRET_K", "sk-secret-value")],
+    );
+    assert!(!o.status.success());
+    let err = text(&o.stderr);
+    assert!(err.contains("retry budget exhausted"), "{err}");
+    assert!(err.contains("Retry-After"), "{err}");
+    assert!(!err.contains("sk-secret-value"), "{err}");
+    let _ = rx.recv().unwrap();
+
+    // 2. Permanent 401 is not retried on `a`, redacts echoed key, falls back to `b`, and `b` stops on refusal.
+    let o = orchnes(
+        &["ask", "--config", cfg_str, "--tier", "T2", "hi"],
+        &[("SECRET_K", "sk-secret-value")],
+    );
+    assert!(!o.status.success());
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("stopped on refusal or content filter"),
+        "{err}"
+    );
+    assert!(
+        err.contains("a: HTTP 401: bad key *** (retry 0, permanent)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("b: refused (category: cyber) (retry 0, refused)"),
+        "{err}"
+    );
+    assert!(!err.contains("sk-secret-value"), "{err}");
+    let _ = rx.recv().unwrap();
+    let _ = rx.recv().unwrap();
+    // The 4th queued OPENAI_OK must never be requested (refusal stopped before any retry or fallback).
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 }

@@ -83,6 +83,12 @@ enum Command {
         skill: Option<String>,
         #[arg(long, default_value_t = 16000)]
         max_tokens: u32,
+        /// Retry transient errors up to N times per model (overrides config).
+        #[arg(long)]
+        retries: Option<u32>,
+        /// Allow replaying ambiguous failures such as post-send timeouts.
+        #[arg(long)]
+        retry_ambiguous: bool,
         /// Print the request that would be sent (keys masked) and exit.
         #[arg(long)]
         dry_run: bool,
@@ -202,6 +208,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             sensitive,
             skill,
             max_tokens,
+            retries,
+            retry_ambiguous,
             dry_run,
             log,
             prompt,
@@ -274,6 +282,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                 };
                 let first = models[0];
+                let effective_retries = retries.or(first.retries).unwrap_or(cfg.retries);
                 let http = gateway::build(first, &req, Some("<api key>")).redacted();
                 println!("model: {} (tier {}, {why})", first.id, first.tier);
                 println!(
@@ -284,6 +293,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         .collect::<Vec<_>>()
                         .join(" → ")
                 );
+                println!("retries: {effective_retries}");
                 println!("POST {}", http.url);
                 for (k, v) in &http.headers {
                     println!("{k}: {v}");
@@ -291,23 +301,54 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&http.body)?);
                 return Ok(ExitCode::SUCCESS);
             }
+            let overrides = gateway::RetryOverrides {
+                retries,
+                retry_ambiguous: retry_ambiguous.then_some(true),
+            };
+            let clock = gateway::SystemClock::new();
             let transport = HttpTransport::new(Duration::from_secs(cfg.timeout_secs));
             let ((c, attempts), why) = match selection {
                 AskTarget::Model { id, why } => (
-                    gateway::complete_model(&cfg, &transport, &req, &id, sensitive, &|v| {
-                        std::env::var(v).ok()
-                    })?,
+                    gateway::complete_model_with(
+                        &cfg,
+                        &transport,
+                        &clock,
+                        &req,
+                        &id,
+                        sensitive,
+                        overrides,
+                        &|v| std::env::var(v).ok(),
+                    )?,
                     why,
                 ),
                 AskTarget::Tier { tier, why } => (
-                    gateway::complete(&cfg, &transport, &req, tier, sensitive, &|v| {
-                        std::env::var(v).ok()
-                    })?,
+                    gateway::complete_with(
+                        &cfg,
+                        &transport,
+                        &clock,
+                        &req,
+                        tier,
+                        sensitive,
+                        overrides,
+                        &|v| std::env::var(v).ok(),
+                    )?,
                     why,
                 ),
             };
             for a in &attempts {
-                eprintln!("tried {}: {}", a.model_id, a.error);
+                eprintln!(
+                    "tried {}: {} (retry {}, {})",
+                    a.model_id, a.error, a.retry, a.class
+                );
+            }
+            let ambiguous_count = attempts
+                .iter()
+                .filter(|a| a.class == gateway::FailureClass::Ambiguous)
+                .count();
+            if ambiguous_count > 0 {
+                eprintln!(
+                    "note: {ambiguous_count} ambiguous attempt(s) (provider billing uncertain)"
+                );
             }
             let cost = c
                 .cost_usd
@@ -318,6 +359,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
             println!("{}", c.text);
             if let Some(path) = log {
+                let evidence = if ambiguous_count > 0 {
+                    format!(
+                        "{} failed before success ({ambiguous_count} ambiguous, billing uncertain)",
+                        attempts.len()
+                    )
+                } else {
+                    format!("{} failed before success", attempts.len())
+                };
                 let entry = runlog::Entry {
                     timestamp: runlog::utc_timestamp(std::time::SystemTime::now()),
                     task: "ASK".into(),
@@ -325,7 +374,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     model: c.model_id.clone(),
                     tier: c.tier.to_string(),
                     verdicts: "-".into(),
-                    evidence: format!("{} failed before success", attempts.len()),
+                    evidence,
                     tokens: format!("{} tok", c.input_tokens + c.output_tokens),
                     cost,
                     why,

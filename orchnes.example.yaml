@@ -9,6 +9,13 @@
 # local: true / compliant: true → allowed for `--sensitive` requests
 
 timeout_secs: 600
+# Optional retry policy (default: 0 retries, CLI `--retries` > per-model `retries` > global):
+# retries: 0
+# retry_base_ms: 500
+# retry_max_ms: 30000
+# max_attempts: 6
+# max_elapsed_secs: 600
+# retry_ambiguous: false
 
 models:
   # --- Free / local (T3). Install Ollama, pull a model, then edit `model`. ---
