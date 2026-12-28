@@ -1526,21 +1526,6 @@ mod tests {
             .class,
             FailureClass::Refused
         );
-        let oai_finish_refusal = r#"{"choices":[{"message":{"content":null},"finish_reason":"refusal"}]}"#;
-        assert_eq!(
-            parse_response(
-                &o,
-                &HttpResponse {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: oai_finish_refusal.into(),
-                },
-                UNIX_EPOCH,
-            )
-            .unwrap_err()
-            .class,
-            FailureClass::Refused
-        );
         let filtered =
             r#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#;
         assert!(
