@@ -306,7 +306,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 retry_ambiguous: retry_ambiguous.then_some(true),
             };
             let clock = gateway::SystemClock::new();
-            let transport = HttpTransport::new(Duration::from_secs(cfg.timeout_secs));
+            let transport_timeout = cfg
+                .max_elapsed_secs
+                .map_or(cfg.timeout_secs, |e| cfg.timeout_secs.min(e));
+            let transport = HttpTransport::new(Duration::from_secs(transport_timeout));
             let ((c, attempts), why) = match selection {
                 AskTarget::Model { id, why } => (
                     gateway::complete_model_with(

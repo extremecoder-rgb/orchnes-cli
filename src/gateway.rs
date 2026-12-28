@@ -138,6 +138,8 @@ pub enum GatewayError {
     NotSensitiveSafe { id: String },
     #[error("stopped on refusal or content filter:\n{}", format_attempts(attempts))]
     Stopped { attempts: Vec<Attempt> },
+    #[error("uncertain outcome (not replayed):\n{}", format_attempts(attempts))]
+    Uncertain { attempts: Vec<Attempt> },
     #[error("retry budget exhausted ({reason}):\n{}", format_attempts(attempts))]
     BudgetExhausted {
         reason: String,
@@ -359,9 +361,9 @@ pub fn parse_response(
             retry_after,
         });
     }
-    let v: Value = serde_json::from_str(&resp.body).map_err(|e| ParsedFailure {
+    let v: Value = serde_json::from_str(&resp.body).map_err(|_| ParsedFailure {
         class: FailureClass::InvalidResponse,
-        message: format!("invalid JSON: {e}"),
+        message: "invalid JSON: malformed body".into(),
         retry_after: None,
     })?;
     let (text, input, output) = match spec.provider {
@@ -371,6 +373,15 @@ pub fn parse_response(
                 return Err(ParsedFailure {
                     class: FailureClass::ContentFilter,
                     message: "output blocked by content filter".into(),
+                    retry_after: None,
+                });
+            }
+            if let Some(refusal) = choice["message"]["refusal"].as_str()
+                && !refusal.trim().is_empty()
+            {
+                return Err(ParsedFailure {
+                    class: FailureClass::Refused,
+                    message: "refused by provider".into(),
                     retry_after: None,
                 });
             }
@@ -385,9 +396,7 @@ pub fn parse_response(
         }
         Provider::Anthropic => {
             if v["stop_reason"] == "refusal" {
-                let category = v["stop_details"]["category"]
-                    .as_str()
-                    .unwrap_or("unspecified");
+                let category = allowlisted_refusal_category(v["stop_details"]["category"].as_str());
                 return Err(ParsedFailure {
                     class: FailureClass::Refused,
                     message: format!("refused (category: {category})"),
@@ -430,14 +439,95 @@ pub fn parse_response(
     })
 }
 
+const ALLOWLISTED_ERROR_IDS: &[&str] = &[
+    "insufficient_quota",
+    "quota_exceeded",
+    "billing_error",
+    "billing_hard_limit_reached",
+    "credit_balance_too_low",
+    "insufficient_credits",
+    "usage_limit_exceeded",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "overloaded_error",
+    "authentication_error",
+    "permission_error",
+    "invalid_request_error",
+    "not_found_error",
+    "request_too_large",
+    "model_not_found",
+    "context_length_exceeded",
+    "api_error",
+    "server_error",
+    "timeout_error",
+    "conflict_error",
+];
+
+fn allowlisted_error_id(parsed: Option<&Value>) -> Option<&'static str> {
+    let v = parsed?;
+    for key in ["code", "type"] {
+        if let Some(raw) = v["error"][key].as_str()
+            && let Some(&allowed) = ALLOWLISTED_ERROR_IDS
+                .iter()
+                .find(|id| id.eq_ignore_ascii_case(raw))
+        {
+            return Some(allowed);
+        }
+    }
+    None
+}
+
+fn allowlisted_refusal_category(raw: Option<&str>) -> &'static str {
+    const CATEGORIES: &[&str] = &[
+        "cyber",
+        "bio",
+        "chem",
+        "weapons",
+        "csam",
+        "self_harm",
+        "harassment",
+        "violence",
+        "unspecified",
+    ];
+    raw.and_then(|c| {
+        CATEGORIES
+            .iter()
+            .copied()
+            .find(|a| a.eq_ignore_ascii_case(c))
+    })
+    .unwrap_or("unspecified")
+}
+
+fn status_diagnostic(status: u16, class: FailureClass) -> &'static str {
+    match status {
+        400 => "bad request",
+        401 => "unauthorized",
+        402 => "payment required",
+        403 => "forbidden",
+        404 => "not found",
+        408 => "request timeout",
+        413 => "payload too large",
+        422 => "unprocessable entity",
+        429 => {
+            if class == FailureClass::QuotaExhausted {
+                "quota exhausted"
+            } else {
+                "rate limited"
+            }
+        }
+        500 => "internal server error",
+        502 => "bad gateway",
+        503 => "service unavailable",
+        504 => "gateway timeout",
+        529 => "overloaded",
+        _ if (400..500).contains(&status) => "client error",
+        _ if (500..600).contains(&status) => "server error",
+        _ => "unexpected status",
+    }
+}
+
 fn classify_http_error(status: u16, body: &str) -> (FailureClass, String) {
     let parsed = serde_json::from_str::<Value>(body).ok();
-    let msg = parsed
-        .as_ref()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| body.chars().take(200).collect())
-        .replace('\n', " ");
-
     let class = match status {
         402 => FailureClass::QuotaExhausted,
         429 => {
@@ -451,7 +541,9 @@ fn classify_http_error(status: u16, body: &str) -> (FailureClass, String) {
         500 | 502 | 503 | 529 => FailureClass::Transient,
         _ => FailureClass::Permanent,
     };
-    (class, msg)
+    let label =
+        allowlisted_error_id(parsed.as_ref()).unwrap_or_else(|| status_diagnostic(status, class));
+    (class, label.to_string())
 }
 
 fn is_quota_exhausted(parsed: Option<&Value>) -> bool {
@@ -713,11 +805,13 @@ impl fmt::Display for TransportError {
 /// Sends HTTP requests; a trait so tests can run without a network.
 pub trait Transport {
     /// Returns structured HTTP response; `Err` only for transport failures.
-    fn post(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError>;
+    /// `timeout` is the remaining deadline budget for this attempt.
+    fn post(&self, req: &HttpRequest, timeout: Duration) -> Result<HttpResponse, TransportError>;
 }
 
 pub struct HttpTransport {
     agent: ureq::Agent,
+    timeout: Duration,
 }
 
 impl HttpTransport {
@@ -727,50 +821,77 @@ impl HttpTransport {
             .http_status_as_error(false)
             .build()
             .into();
-        HttpTransport { agent }
+        HttpTransport { agent, timeout }
     }
 }
 
-fn classify_ureq_error(err: &ureq::Error) -> TransportErrorKind {
+fn classify_ureq_error(err: &ureq::Error) -> (TransportErrorKind, &'static str) {
     match err {
-        ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::Tls(_)
-        | ureq::Error::Rustls(_)
-        | ureq::Error::Pem(_) => TransportErrorKind::PreSend,
-        ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => {
-            TransportErrorKind::PreSend
+        ureq::Error::HostNotFound => (TransportErrorKind::PreSend, "host not found"),
+        ureq::Error::ConnectionFailed => (TransportErrorKind::PreSend, "connection failed"),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => {
+            (TransportErrorKind::PreSend, "TLS error")
         }
-        ureq::Error::Timeout(_) => TransportErrorKind::Ambiguous,
+        ureq::Error::Timeout(ureq::Timeout::Resolve) => {
+            (TransportErrorKind::PreSend, "DNS resolve timed out")
+        }
+        ureq::Error::Timeout(ureq::Timeout::Connect) => {
+            (TransportErrorKind::PreSend, "connect timed out")
+        }
+        ureq::Error::Timeout(_) => (TransportErrorKind::Ambiguous, "request timed out"),
         ureq::Error::Io(io_err) => match io_err.kind() {
-            io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable => TransportErrorKind::PreSend,
-            _ => TransportErrorKind::Ambiguous,
+            io::ErrorKind::ConnectionRefused => (TransportErrorKind::PreSend, "connection refused"),
+            io::ErrorKind::AddrNotAvailable => {
+                (TransportErrorKind::PreSend, "address not available")
+            }
+            io::ErrorKind::NetworkUnreachable => {
+                (TransportErrorKind::PreSend, "network unreachable")
+            }
+            io::ErrorKind::HostUnreachable => (TransportErrorKind::PreSend, "host unreachable"),
+            io::ErrorKind::TimedOut => (TransportErrorKind::Ambiguous, "I/O timed out"),
+            io::ErrorKind::ConnectionReset => (TransportErrorKind::Ambiguous, "connection reset"),
+            io::ErrorKind::ConnectionAborted => {
+                (TransportErrorKind::Ambiguous, "connection aborted")
+            }
+            io::ErrorKind::UnexpectedEof => (TransportErrorKind::Ambiguous, "unexpected EOF"),
+            io::ErrorKind::BrokenPipe => (TransportErrorKind::Ambiguous, "broken pipe"),
+            _ => (TransportErrorKind::Ambiguous, "I/O error"),
         },
-        ureq::Error::BadUri(_)
-        | ureq::Error::Http(_)
-        | ureq::Error::InvalidProxyUrl
-        | ureq::Error::RequireHttpsOnly(_)
-        | ureq::Error::BodyExceedsLimit(_)
-        | ureq::Error::RedirectFailed
-        | ureq::Error::TooManyRedirects
-        | ureq::Error::LargeResponseHeader(_, _)
-        | ureq::Error::Protocol(_) => TransportErrorKind::Permanent,
-        _ => TransportErrorKind::Ambiguous,
+        ureq::Error::BadUri(_) => (TransportErrorKind::Permanent, "invalid URL"),
+        ureq::Error::Http(_) => (TransportErrorKind::Permanent, "HTTP error"),
+        ureq::Error::InvalidProxyUrl => (TransportErrorKind::Permanent, "invalid proxy URL"),
+        ureq::Error::RequireHttpsOnly(_) => (TransportErrorKind::Permanent, "HTTPS required"),
+        ureq::Error::BodyExceedsLimit(_) => {
+            (TransportErrorKind::Permanent, "request body exceeds limit")
+        }
+        ureq::Error::RedirectFailed => (TransportErrorKind::Permanent, "redirect failed"),
+        ureq::Error::TooManyRedirects => (TransportErrorKind::Permanent, "too many redirects"),
+        ureq::Error::LargeResponseHeader(_, _) => {
+            (TransportErrorKind::Permanent, "response header too large")
+        }
+        ureq::Error::Protocol(_) => (TransportErrorKind::Permanent, "HTTP protocol error"),
+        _ => (TransportErrorKind::Ambiguous, "transport error"),
     }
 }
 
 impl Transport for HttpTransport {
-    fn post(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let mut r = self.agent.post(&req.url);
+    fn post(&self, req: &HttpRequest, timeout: Duration) -> Result<HttpResponse, TransportError> {
+        let effective_timeout = self.timeout.min(timeout);
+        let mut r = self
+            .agent
+            .post(&req.url)
+            .config()
+            .timeout_global(Some(effective_timeout))
+            .build();
         for (k, v) in &req.headers {
             r = r.header(k, v);
         }
-        let mut resp = r.send(req.body.to_string()).map_err(|e| TransportError {
-            kind: classify_ureq_error(&e),
-            message: e.to_string(),
+        let mut resp = r.send(req.body.to_string()).map_err(|e| {
+            let (kind, message) = classify_ureq_error(&e);
+            TransportError {
+                kind,
+                message: message.to_string(),
+            }
         })?;
         let status = resp.status().as_u16();
         let headers = resp
@@ -782,16 +903,16 @@ impl Transport for HttpTransport {
                     .map(|val| (k.as_str().to_string(), val.to_string()))
             })
             .collect();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TransportError {
-                kind: match classify_ureq_error(&e) {
+        let body = resp.body_mut().read_to_string().map_err(|e| {
+            let (kind, message) = classify_ureq_error(&e);
+            TransportError {
+                kind: match kind {
                     TransportErrorKind::Permanent => TransportErrorKind::Permanent,
                     _ => TransportErrorKind::Ambiguous,
                 },
-                message: e.to_string(),
-            })?;
+                message: message.to_string(),
+            }
+        })?;
         Ok(HttpResponse {
             status,
             headers,
@@ -1026,9 +1147,13 @@ fn complete_models(
                 });
             }
 
+            let remaining = deadline.saturating_sub(elapsed);
             let http = build(spec, req, key.as_deref());
             http_calls += 1;
-            let outcome = match transport.post(&http) {
+            let result = transport.post(&http, remaining);
+            let elapsed_after = clock.now_mono().saturating_sub(start);
+
+            let outcome = match result {
                 Ok(resp) => parse_response(spec, &resp, clock.now_utc()),
                 Err(te) => Err(ParsedFailure {
                     class: match te.kind {
@@ -1042,7 +1167,25 @@ fn complete_models(
             };
 
             let failure = match outcome {
-                Ok(c) => return Ok((c, attempts)),
+                Ok(c) => {
+                    if elapsed_after >= deadline {
+                        attempts.push(Attempt {
+                            model_id: spec.id.clone(),
+                            retry,
+                            class: FailureClass::Ambiguous,
+                            error: "response arrived after deadline".into(),
+                        });
+                        return Err(GatewayError::BudgetExhausted {
+                            reason: format!(
+                                "request completed after deadline ({:.2}s >= {:.2}s)",
+                                elapsed_after.as_secs_f64(),
+                                deadline.as_secs_f64()
+                            ),
+                            attempts,
+                        });
+                    }
+                    return Ok((c, attempts));
+                }
                 Err(f) => f,
             };
 
@@ -1058,12 +1201,23 @@ fn complete_models(
                 FailureClass::Refused | FailureClass::ContentFilter => {
                     return Err(GatewayError::Stopped { attempts });
                 }
+                FailureClass::Ambiguous if !allow_ambiguous => {
+                    return Err(GatewayError::Uncertain { attempts });
+                }
                 FailureClass::QuotaExhausted
                 | FailureClass::Permanent
                 | FailureClass::InvalidResponse
                 | FailureClass::MissingCredential => break,
-                FailureClass::Ambiguous if !allow_ambiguous => break,
                 FailureClass::RateLimited | FailureClass::Transient | FailureClass::Ambiguous => {
+                    if elapsed_after >= deadline {
+                        return Err(GatewayError::BudgetExhausted {
+                            reason: format!(
+                                "elapsed time ({:.2}s) reached deadline",
+                                elapsed_after.as_secs_f64()
+                            ),
+                            attempts,
+                        });
+                    }
                     if retry == max_retries {
                         break;
                     }
@@ -1084,8 +1238,7 @@ fn complete_models(
                     let backoff = Duration::from_millis(half + clock.jitter_ms(exp_ms - half));
                     let wait = failure.retry_after.unwrap_or(backoff);
 
-                    let elapsed = clock.now_mono().saturating_sub(start);
-                    let remaining = deadline.saturating_sub(elapsed);
+                    let remaining = deadline.saturating_sub(elapsed_after);
                     if wait >= remaining {
                         let label = if failure.retry_after.is_some() {
                             "Retry-After"
@@ -1157,6 +1310,8 @@ mod tests {
     struct Mock {
         replies: RefCell<Vec<Result<HttpResponse, TransportError>>>,
         seen: RefCell<Vec<HttpRequest>>,
+        seen_timeouts: RefCell<Vec<Duration>>,
+        on_post: Option<Box<dyn Fn()>>,
     }
 
     impl Mock {
@@ -1183,13 +1338,23 @@ mod tests {
             Mock {
                 replies: RefCell::new(replies.into_iter().rev().collect()),
                 seen: RefCell::new(Vec::new()),
+                seen_timeouts: RefCell::new(Vec::new()),
+                on_post: None,
             }
         }
     }
 
     impl Transport for Mock {
-        fn post(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        fn post(
+            &self,
+            req: &HttpRequest,
+            timeout: Duration,
+        ) -> Result<HttpResponse, TransportError> {
             self.seen.borrow_mut().push(req.clone());
+            self.seen_timeouts.borrow_mut().push(timeout);
+            if let Some(f) = &self.on_post {
+                f();
+            }
             self.replies.borrow_mut().pop().expect("unexpected request")
         }
     }
@@ -1316,9 +1481,27 @@ mod tests {
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
         assert_eq!(
             parse(&a, 529, overloaded).unwrap_err(),
-            "HTTP 529: Overloaded"
+            "HTTP 529: overloaded_error"
+        );
+        let unknown_cat = r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"echoed-prompt-secret"}}"#;
+        assert_eq!(
+            parse(&a, 200, unknown_cat).unwrap_err(),
+            "refused (category: unspecified)"
         );
         let o = spec("o", Provider::Openai, Tier::T2);
+        let oai_refusal = r#"{"choices":[{"message":{"content":null,"refusal":"cannot answer SECRET"},"finish_reason":"stop"}]}"#;
+        let err = parse_response(
+            &o,
+            &HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: oai_refusal.into(),
+            },
+            UNIX_EPOCH,
+        )
+        .unwrap_err();
+        assert_eq!(err.class, FailureClass::Refused);
+        assert!(!err.message.contains("SECRET"));
         let filtered =
             r#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#;
         assert!(
@@ -1685,12 +1868,12 @@ mod tests {
         assert_eq!(attempts[0].class, FailureClass::QuotaExhausted);
         assert!(clock.sleeps.borrow().is_empty());
 
-        // 3. Ambiguous timeout is NOT replayed on `a` by default, but CAN be replayed when explicitly allowed.
+        // 3. Ambiguous timeout MUST halt with Uncertain and NOT hit `b` by default.
         let clock = FakeClock::new();
         let mock = Mock::with_responses(vec![
             Err(TransportError {
                 kind: TransportErrorKind::Ambiguous,
-                message: "timed out reading response".into(),
+                message: "request timed out".into(),
             }),
             Ok(HttpResponse {
                 status: 200,
@@ -1698,7 +1881,7 @@ mod tests {
                 body: OPENAI_OK.into(),
             }),
         ]);
-        let (res, attempts) = complete_with(
+        let err = complete_with(
             &c,
             &mock,
             &clock,
@@ -1708,15 +1891,23 @@ mod tests {
             RetryOverrides::default(),
             &|_| None,
         )
-        .unwrap();
-        assert_eq!(res.model_id, "b");
-        assert_eq!(attempts[0].class, FailureClass::Ambiguous);
+        .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::Uncertain { ref attempts } if attempts.len() == 1 && attempts[0].class == FailureClass::Ambiguous),
+            "{err}"
+        );
+        assert_eq!(
+            mock.seen.borrow().len(),
+            1,
+            "must not replay on second candidate"
+        );
 
+        // Explicitly opting in allows replay within budget.
         let clock = FakeClock::new();
         let mock = Mock::with_responses(vec![
             Err(TransportError {
                 kind: TransportErrorKind::Ambiguous,
-                message: "timed out reading response".into(),
+                message: "request timed out".into(),
             }),
             Ok(HttpResponse {
                 status: 200,
@@ -1740,7 +1931,34 @@ mod tests {
         .unwrap();
         assert_eq!(res.model_id, "a");
 
-        // 4. Content filter / refusal stops immediately without retrying or routing around to `b`.
+        // 4. OpenAI structured refusal (`message.refusal`) stops immediately without routing to `b`.
+        let clock = FakeClock::new();
+        let mock = Mock::new(vec![
+            Ok((
+                200,
+                r#"{"choices":[{"message":{"content":null,"refusal":"echoed sensitive prompt"},"finish_reason":"stop"}]}"#,
+            )),
+            Ok((200, OPENAI_OK)),
+        ]);
+        let err = complete_with(
+            &c,
+            &mock,
+            &clock,
+            &req(),
+            Tier::T2,
+            false,
+            RetryOverrides::default(),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::Stopped { ref attempts } if attempts.len() == 1 && attempts[0].class == FailureClass::Refused),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("echoed sensitive prompt"));
+        assert_eq!(mock.seen.borrow().len(), 1);
+
+        // 5. Content filter stops immediately without retrying or routing around to `b`.
         let clock = FakeClock::new();
         let mock = Mock::new(vec![
             Ok((
@@ -1762,6 +1980,78 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, GatewayError::Stopped { ref attempts } if attempts.len() == 1));
         assert_eq!(mock.seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn deadline_caps_transport_timeout_and_rejects_late_completion() {
+        use std::rc::Rc;
+        struct SharedClock(Rc<FakeClock>);
+        impl Clock for SharedClock {
+            fn now_mono(&self) -> Duration {
+                self.0.now_mono()
+            }
+            fn now_utc(&self) -> SystemTime {
+                self.0.now_utc()
+            }
+            fn sleep(&self, dur: Duration) {
+                self.0.sleep(dur)
+            }
+            fn jitter_ms(&self, max_ms: u64) -> u64 {
+                self.0.jitter_ms(max_ms)
+            }
+        }
+
+        let mut c = cfg(vec![spec("a", Provider::Openai, Tier::T2)]);
+        c.timeout_secs = 600;
+        c.max_elapsed_secs = Some(5);
+        c.retries = 2;
+
+        // First call takes 2s (503), second call gets remaining ~2.5s timeout and finishes late (at 6s).
+        let clock = Rc::new(FakeClock::new());
+        let clock_for_post = Rc::clone(&clock);
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_for_post = Rc::clone(&calls);
+        let mut mock = Mock::with_responses(vec![
+            Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: "busy".into(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: OPENAI_OK.into(),
+            }),
+        ]);
+        mock.on_post = Some(Box::new(move || {
+            let n = calls_for_post.get();
+            calls_for_post.set(n + 1);
+            let delta = if n == 0 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            clock_for_post.mono.set(clock_for_post.mono.get() + delta);
+        }));
+
+        let err = complete_with(
+            &c,
+            &mock,
+            &SharedClock(Rc::clone(&clock)),
+            &req(),
+            Tier::T2,
+            false,
+            RetryOverrides::default(),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::BudgetExhausted { ref attempts, .. } if attempts.len() == 2 && attempts[1].class == FailureClass::Ambiguous),
+            "{err}"
+        );
+        let timeouts = mock.seen_timeouts.borrow();
+        assert_eq!(timeouts[0], Duration::from_secs(5));
+        assert_eq!(timeouts[1], Duration::from_millis(2_500));
     }
 
     #[test]
@@ -1788,18 +2078,25 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, GatewayError::AllFailed { ref attempts } if attempts.len() == 2));
 
-        // CLI overrides model (1 -> 2, so 3 total calls), and redacts echoed secrets.
+        // CLI overrides model (1 -> 2, so 3 total calls), and upstream message/prompt/key are never leaked.
         let clock = FakeClock::new();
         let mock = Mock::new(vec![
-            Ok((503, "err sk-super-secret")),
-            Ok((503, "err")),
+            Ok((
+                503,
+                r#"{"error":{"message":"echoed sk-super-secret and private-prompt-text"}}"#,
+            )),
+            Ok((503, "raw-body private-prompt-text sk-super-secret")),
             Ok((200, OPENAI_OK)),
         ]);
         let (res, attempts) = complete_model_with(
             &c,
             &mock,
             &clock,
-            &req(),
+            &Request {
+                system: None,
+                prompt: "private-prompt-text".into(),
+                max_tokens: 100,
+            },
             "a",
             false,
             RetryOverrides {
@@ -1811,8 +2108,12 @@ mod tests {
         .unwrap();
         assert_eq!(res.model_id, "a");
         assert_eq!(attempts.len(), 2);
-        assert!(!attempts[0].error.contains("sk-super-secret"));
-        assert!(attempts[0].error.contains("***"));
+        for a in &attempts {
+            assert_eq!(a.error, "HTTP 503: service unavailable");
+            assert!(!a.error.contains("sk-super-secret"));
+            assert!(!a.error.contains("private-prompt-text"));
+            assert!(!a.error.contains("raw-body"));
+        }
     }
 
     #[test]
