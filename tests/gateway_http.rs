@@ -735,3 +735,120 @@ fn ask_stops_on_openai_structured_refusal() {
         "OpenAI refusal must not route to next candidate"
     );
 }
+
+#[test]
+fn ask_halts_on_malformed_200_and_failed_body_read_without_calling_backup() {
+    // 1. Malformed HTTP 200 body must halt as uncertain; backup must receive zero requests.
+    let (base, rx) = fake_provider_headers(vec![
+        (200, Vec::new(), "not-json secret-prompt".into()),
+        (200, Vec::new(), OPENAI_OK.into()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("g1.yaml");
+    fs::write(
+        &cfg,
+        format!(
+            "retries: 2\nmodels:\n\
+             \x20 - {{id: a, provider: openai, base_url: '{base}/v1', model: m1, tier: T2, local: true}}\n\
+             \x20 - {{id: b, provider: openai, base_url: '{base}/v1', model: m2, tier: T1, local: true}}\n"
+        ),
+    )
+    .unwrap();
+    let o = orchnes(
+        &[
+            "ask",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--tier",
+            "T2",
+            "secret-prompt",
+        ],
+        &[],
+    );
+    assert!(!o.status.success());
+    let err = text(&o.stderr);
+    assert!(err.contains("uncertain outcome"), "{err}");
+    assert!(err.contains("invalid-response"), "{err}");
+    assert!(!err.contains("secret-prompt"), "{err}");
+    assert!(!err.contains("not-json"), "{err}");
+    let _ = rx.recv().unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "malformed 200 must not replay on backup candidate"
+    );
+
+    // 2. Body-read protocol error after HTTP 200 headers arrived must halt as uncertain; backup gets zero requests.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, raw_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for i in 0..2 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut content_len = 0usize;
+            while reader.read_line(&mut line).is_ok() {
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut buf = vec![0; content_len];
+            let _ = reader.read_exact(&mut buf);
+            let _ = tx.send(i);
+            let mut stream = stream;
+            if i == 0 {
+                // Invalid chunk-size header after 200 headers triggers a protocol error during read_to_string().
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\nZZ\r\n"
+                );
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{OPENAI_OK}",
+                    OPENAI_OK.len()
+                );
+            }
+        }
+    });
+    let cfg2 = dir.path().join("g2.yaml");
+    fs::write(
+        &cfg2,
+        format!(
+            "retries: 2\nmodels:\n\
+             \x20 - {{id: a, provider: openai, base_url: '{raw_base}/v1', model: m1, tier: T2, local: true}}\n\
+             \x20 - {{id: b, provider: openai, base_url: '{raw_base}/v1', model: m2, tier: T1, local: true}}\n"
+        ),
+    )
+    .unwrap();
+    let o = orchnes(
+        &[
+            "ask",
+            "--config",
+            cfg2.to_str().unwrap(),
+            "--tier",
+            "T2",
+            "hi",
+        ],
+        &[],
+    );
+    assert!(!o.status.success());
+    let err = text(&o.stderr);
+    assert!(err.contains("uncertain outcome"), "{err}");
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(!err.contains("backup"), "{err}");
+    assert_eq!(raw_rx.recv().unwrap(), 0);
+    assert!(
+        raw_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "failed body read after 200 headers must not replay on backup candidate"
+    );
+}

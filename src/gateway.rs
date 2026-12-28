@@ -303,7 +303,7 @@ pub enum FailureClass {
     Refused,
     /// Provider output blocked by content filter (`finish_reason: content_filter`).
     ContentFilter,
-    /// 2xx response had invalid JSON or empty text.
+    /// 2xx response had invalid JSON or empty text (outcome uncertain).
     InvalidResponse,
     /// Configured credential env var is unset or empty (no HTTP request sent).
     MissingCredential,
@@ -904,12 +904,10 @@ impl Transport for HttpTransport {
             })
             .collect();
         let body = resp.body_mut().read_to_string().map_err(|e| {
-            let (kind, message) = classify_ureq_error(&e);
+            let (_, message) = classify_ureq_error(&e);
             TransportError {
-                kind: match kind {
-                    TransportErrorKind::Permanent => TransportErrorKind::Permanent,
-                    _ => TransportErrorKind::Ambiguous,
-                },
+                // Response headers already arrived, so any body-read failure is post-send/ambiguous.
+                kind: TransportErrorKind::Ambiguous,
                 message: message.to_string(),
             }
         })?;
@@ -1201,14 +1199,16 @@ fn complete_models(
                 FailureClass::Refused | FailureClass::ContentFilter => {
                     return Err(GatewayError::Stopped { attempts });
                 }
-                FailureClass::Ambiguous if !allow_ambiguous => {
+                FailureClass::Ambiguous | FailureClass::InvalidResponse if !allow_ambiguous => {
                     return Err(GatewayError::Uncertain { attempts });
                 }
                 FailureClass::QuotaExhausted
                 | FailureClass::Permanent
-                | FailureClass::InvalidResponse
                 | FailureClass::MissingCredential => break,
-                FailureClass::RateLimited | FailureClass::Transient | FailureClass::Ambiguous => {
+                FailureClass::RateLimited
+                | FailureClass::Transient
+                | FailureClass::Ambiguous
+                | FailureClass::InvalidResponse => {
                     if elapsed_after >= deadline {
                         return Err(GatewayError::BudgetExhausted {
                             reason: format!(
@@ -2052,6 +2052,82 @@ mod tests {
         let timeouts = mock.seen_timeouts.borrow();
         assert_eq!(timeouts[0], Duration::from_secs(5));
         assert_eq!(timeouts[1], Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn malformed_and_empty_200_halt_as_uncertain_unless_opted_in() {
+        let mut c = cfg(vec![
+            spec("a", Provider::Openai, Tier::T2),
+            spec("b", Provider::Openai, Tier::T1),
+        ]);
+        c.retries = 2;
+
+        // 1. Malformed JSON on HTTP 200 halts with Uncertain; `b` gets zero requests.
+        let clock = FakeClock::new();
+        let mock = Mock::new(vec![Ok((200, "not json")), Ok((200, OPENAI_OK))]);
+        let err = complete_with(
+            &c,
+            &mock,
+            &clock,
+            &req(),
+            Tier::T2,
+            false,
+            RetryOverrides::default(),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::Uncertain { ref attempts } if attempts.len() == 1 && attempts[0].class == FailureClass::InvalidResponse),
+            "{err}"
+        );
+        assert_eq!(mock.seen.borrow().len(), 1);
+
+        // 2. Empty content on HTTP 200 halts with Uncertain; `b` gets zero requests.
+        let clock = FakeClock::new();
+        let mock = Mock::new(vec![
+            Ok((
+                200,
+                r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#,
+            )),
+            Ok((200, OPENAI_OK)),
+        ]);
+        let err = complete_with(
+            &c,
+            &mock,
+            &clock,
+            &req(),
+            Tier::T2,
+            false,
+            RetryOverrides::default(),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::Uncertain { ref attempts } if attempts.len() == 1 && attempts[0].class == FailureClass::InvalidResponse),
+            "{err}"
+        );
+        assert_eq!(mock.seen.borrow().len(), 1);
+
+        // 3. Explicit opt-in allows replay within budget.
+        let clock = FakeClock::new();
+        let mock = Mock::new(vec![Ok((200, "not json")), Ok((200, OPENAI_OK))]);
+        let (res, attempts) = complete_with(
+            &c,
+            &mock,
+            &clock,
+            &req(),
+            Tier::T2,
+            false,
+            RetryOverrides {
+                retries: None,
+                retry_ambiguous: Some(true),
+            },
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(res.model_id, "a");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].class, FailureClass::InvalidResponse);
     }
 
     #[test]

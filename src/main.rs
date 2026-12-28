@@ -346,7 +346,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let ambiguous_count = attempts
                 .iter()
-                .filter(|a| a.class == gateway::FailureClass::Ambiguous)
+                .filter(|a| {
+                    matches!(
+                        a.class,
+                        gateway::FailureClass::Ambiguous | gateway::FailureClass::InvalidResponse
+                    )
+                })
                 .count();
             if ambiguous_count > 0 {
                 eprintln!(
