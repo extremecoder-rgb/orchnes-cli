@@ -385,6 +385,13 @@ pub fn parse_response(
                     retry_after: None,
                 });
             }
+            if choice["finish_reason"] == "refusal" {
+                return Err(ParsedFailure {
+                    class: FailureClass::Refused,
+                    message: "refused by provider".into(),
+                    retry_after: None,
+                });
+            }
             (
                 choice["message"]["content"]
                     .as_str()
@@ -864,12 +871,13 @@ fn classify_ureq_error(err: &ureq::Error) -> (TransportErrorKind, &'static str) 
         ureq::Error::BodyExceedsLimit(_) => {
             (TransportErrorKind::Permanent, "request body exceeds limit")
         }
-        ureq::Error::RedirectFailed => (TransportErrorKind::Permanent, "redirect failed"),
-        ureq::Error::TooManyRedirects => (TransportErrorKind::Permanent, "too many redirects"),
+        // These happen after contacting the server, so the request may already have been processed.
+        ureq::Error::RedirectFailed => (TransportErrorKind::Ambiguous, "redirect failed"),
+        ureq::Error::TooManyRedirects => (TransportErrorKind::Ambiguous, "too many redirects"),
         ureq::Error::LargeResponseHeader(_, _) => {
-            (TransportErrorKind::Permanent, "response header too large")
+            (TransportErrorKind::Ambiguous, "response header too large")
         }
-        ureq::Error::Protocol(_) => (TransportErrorKind::Permanent, "HTTP protocol error"),
+        ureq::Error::Protocol(_) => (TransportErrorKind::Ambiguous, "HTTP protocol error"),
         _ => (TransportErrorKind::Ambiguous, "transport error"),
     }
 }
@@ -1502,6 +1510,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.class, FailureClass::Refused);
         assert!(!err.message.contains("SECRET"));
+        let oai_finish_refusal =
+            r#"{"choices":[{"message":{"content":null},"finish_reason":"refusal"}]}"#;
+        assert_eq!(
+            parse_response(
+                &o,
+                &HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: oai_finish_refusal.into(),
+                },
+                UNIX_EPOCH,
+            )
+            .unwrap_err()
+            .class,
+            FailureClass::Refused
+        );
+        let oai_finish_refusal = r#"{"choices":[{"message":{"content":null},"finish_reason":"refusal"}]}"#;
+        assert_eq!(
+            parse_response(
+                &o,
+                &HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: oai_finish_refusal.into(),
+                },
+                UNIX_EPOCH,
+            )
+            .unwrap_err()
+            .class,
+            FailureClass::Refused
+        );
         let filtered =
             r#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#;
         assert!(
@@ -1556,6 +1595,22 @@ mod tests {
                 .unwrap_err()
                 .class,
             FailureClass::Ambiguous
+        );
+        assert_eq!(
+            classify_ureq_error(&ureq::Error::RedirectFailed).0,
+            TransportErrorKind::Ambiguous
+        );
+        assert_eq!(
+            classify_ureq_error(&ureq::Error::LargeResponseHeader(10, 5)).0,
+            TransportErrorKind::Ambiguous
+        );
+        assert_eq!(
+            classify_ureq_error(&ureq::Error::BadUri("bad".into())).0,
+            TransportErrorKind::Permanent
+        );
+        assert_eq!(
+            classify_ureq_error(&ureq::Error::HostNotFound).0,
+            TransportErrorKind::PreSend
         );
     }
 
